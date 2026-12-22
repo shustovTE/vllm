@@ -242,6 +242,41 @@ def prepare_humming_linear(
     )
 
 
+def _ordered_tuning_config(
+    layer_config: "LayerConfig", device: torch.device
+) -> str | None:
+    """Preserve dense GEMM tiling while ordering eligible Stream-K partials."""
+    if not envs.VLLM_HUMMING_USE_ORDERED_STREAM_K or envs.VLLM_BATCH_INVARIANT:
+        return None
+
+    if not hasattr(_hm.TuningConfig, "use_ordered_stream_k"):
+        raise RuntimeError(
+            "VLLM_HUMMING_USE_ORDERED_STREAM_K requires Humming with "
+            "TuningConfig.use_ordered_stream_k support"
+        )
+    schedules = _hm.get_heuristics_config(
+        layer_config,
+        gemm_type="dense",
+        use_batch_invariant=False,
+        use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
+        device=device,
+    )
+    # Humming caches the heuristic result. Never modify a shared interval.
+    intervals = []
+    for lo, hi, config in schedules:
+        use_tma_c = config.get("use_tma_c")
+        if use_tma_c is None:
+            use_tma_c = config.get("use_tma", False)
+        if use_tma_c:
+            supported = getattr(layer_config, "supports_ordered_tma_stream_k", False)
+        else:
+            supported = not config.get("use_warp_spec")
+        if supported and config.get("use_stream_k", True):
+            config = {**config, "use_ordered_stream_k": True}
+        intervals.append((lo, hi, config))
+    return json.dumps(intervals)
+
+
 @dataclass(frozen=True)
 class HummingLinearForward:
     """The forward of one Humming linear layer, with its arguments resolved and
@@ -258,6 +293,7 @@ class HummingLinearForward:
     hadamard_block_size: int
     quant_key: QuantKey | None
     scale_layout: ScaleLayout | None
+    tuning_config: str | None = None
 
     def input_quant_key(self) -> QuantKey | None:
         return self.quant_key
@@ -330,6 +366,7 @@ class HummingLinearForward:
                     "gemm_type": "dense",
                 }
             ),
+            tuning_config=_ordered_tuning_config(layer_config, layer.weight.device),
             locks=_hm.create_humming_locks(layer.weight.device),
             tensors=tensors,
             input_scale=input_scale,
@@ -375,6 +412,7 @@ class HummingLinearForward:
             hadamard_block_size=self.hadamard_block_size,
             locks=self.locks,
             compute_config=self.compute_config,
+            tuning_config=self.tuning_config,
             **self.tensors,
         )
         return output.view(*orig_shape[:-1], output.size(-1))
